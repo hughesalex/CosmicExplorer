@@ -6,7 +6,7 @@ A single-page, zero-install 3D map of the universe, from the planets of the Sola
 
 [![Cosmic Explorer: a 1 g trip to the Galactic Centre takes 26,670 years on Earth but only 19.8 years for the crew](docs/screenshot.png)](https://hughesalex.github.io/CosmicExplorer/)
 
-To run it locally, open `index.html` in a modern browser. It loads Three.js from a CDN, so you need an internet connection the first time.
+To run it locally, open `index.html` in a modern browser. It is fully self-contained and makes no network requests, so it works offline. Three.js r160 is embedded in the page, tree-shaken to just the classes it uses. If you start using a new `THREE.*` class, run `npm install --no-save three@0.160.0 esbuild` and then `node tools/embed-three.mjs` to rebuild the embedded copy.
 
 ## The map
 
