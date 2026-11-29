@@ -19,7 +19,9 @@ The view spans about 18 orders of magnitude, from a 2-million-km close-up of a p
 
 The eight planets sit at their real positions on 1 January 2027 (from JPL's approximate Keplerian elements), with their orbits drawn. They don't move: the date is a fixed snapshot so you can compare travel times.
 
-Star, nebula, galaxy, cluster and quasar positions come from real catalogue coordinates and distances. Distant objects are placed at their present-day (comoving) distance, computed from their redshift. The Milky Way's structure, the background field stars, the galaxy field and the cosmic web are procedurally generated illustrations, anchored on real clusters and voids.
+Star, nebula, galaxy, cluster and quasar positions come from real catalogue coordinates and distances. Distant objects are placed at their present-day (comoving) distance, computed from their redshift. The Milky Way's structure and the background field stars are procedurally generated illustrations.
+
+The cosmic web is real out to about 500 million light-years: 43,500 galaxies from the 2MASS Redshift Survey (Huchra et al. 2012, ApJS 199, 26), placed by redshift, with the radial "fingers of God" of galaxy clusters squashed and the Milky Way's zone of avoidance filled by mirroring the survey strips either side of it. Beyond that the survey thins out, so the web comes from a ΛCDM N-body simulation (256³ particles in a 2.4-billion-ly box), turned so that its richest knots fall on the real Shapley and Hercules superclusters and the Sloan Great Wall, with a void on the Boötes Void. On the scale of the whole observable universe, copies of the simulated volume fill space; there the web is finer than the spacing of the points, and the universe looks close to uniform, as it really does. The scripts that build the point data are in `tools/cosmic-web/`.
 
 ## The journey planner
 
