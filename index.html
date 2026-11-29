@@ -4412,16 +4412,21 @@ const camera = new THREE.PerspectiveCamera(FOV, 1, 1e-4, 1e15);
 camera.up.set(0, 0, 1);
 
 const VS = `
-attribute vec3 acol; attribute float psize; attribute float wsize; attribute float aalpha;
-uniform float uScale, uProj, uOpacity, uDpr, uMaxPx, uMinPx, uSmallGain;
+attribute vec3 acol; attribute float psize; attribute float wsize; attribute float aalpha; attribute float arho; attribute float arank;
+uniform float uScale, uProj, uOpacity, uDpr, uMaxPx, uMinPx, uSmallGain, uLod, uT, uWin0, uWin1, uBoostMax;
 varying vec3 vCol; varying float vA;
 void main(){
   vec4 mv = modelViewMatrix * vec4(position, 1.0);
   gl_Position = projectionMatrix * mv;
   float d = -mv.z;
   float ws = wsize * uScale * uProj / max(d, 1e-6);
-  float s = max(psize * uDpr, ws);
-  float a = aalpha * uOpacity;
+  float boost = 1.0, a = aalpha * uOpacity;
+  if (uLod > 0.5) {   // cosmic web: even density at every zoom (see the cosmic-web section)
+    if (arank > uT / arho) a = 0.0;
+    boost = clamp(uT / arho, 1.0, uBoostMax);
+    a *= 1.0 - smoothstep(uWin0, uWin1, length((modelMatrix * vec4(position, 1.0)).xyz));
+  }
+  float s = max(psize * uDpr * sqrt(boost), ws);   // light ∝ size² while below uMinPx
   if (s > uMaxPx) { a *= uMaxPx / s; s = uMaxPx; }
   // Points much smaller than a pixel flicker: whether a star lights a pixel, and how brightly,
   // depends on where it falls between pixel centres, so the tiniest rotation reshuffles which
@@ -4447,7 +4452,8 @@ void main(){
 const MIN_PX = 4.0;
 const allMats = [];
 function pointMaterial() {
-  const m = new THREE.ShaderMaterial({ uniforms: { uScale: { value: 1 }, uProj: { value: 500 }, uOpacity: { value: 1 }, uDpr: { value: 1 }, uMaxPx: { value: 160 }, uMinPx: { value: MIN_PX }, uSmallGain: { value: 1 } },
+  const m = new THREE.ShaderMaterial({ uniforms: { uScale: { value: 1 }, uProj: { value: 500 }, uOpacity: { value: 1 }, uDpr: { value: 1 }, uMaxPx: { value: 160 }, uMinPx: { value: MIN_PX }, uSmallGain: { value: 1 },
+      uLod: { value: 0 }, uT: { value: 1 }, uWin0: { value: .9 }, uWin1: { value: 1.6 }, uBoostMax: { value: 6 } },
     vertexShader: VS, fragmentShader: FS, transparent: true, depthTest: false, depthWrite: false, blending: THREE.AdditiveBlending });
   allMats.push(m); return m;
 }
@@ -4595,54 +4601,59 @@ async function unpackWeb(b64, half) {
   return { n, pos, cls };
 }
 const smooth01 = (x, a, b) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
-// the nearby web stays on when zoomed right out: it's the dense heart of the thinning far web below
-const WEB_FADE_SIM = [4e6, 2.5e7, 1e12, 1e13];
-// zoomed far out, thousands of points pile onto each pixel of the dense middle; dim it as the view grows
-const WEB_ZOOMOUT = [4e9, 1.3];
+// --- the cosmic web, seen at an even density at every zoom ---
+// The universe is, on average, equally full everywhere, but the data are not: 2MRS is dense close to us and thins
+// with distance, the simulation fills a 1.2-Gly ball, and beyond that (out to the 46-Gly particle horizon) we can
+// only afford points that thin out as r^-3.5. Each point carries ρ, the density of points around it relative to the
+// simulation's. The shader (uLod) then shows the same density of light everywhere: zoomed out it keeps a random
+// subset of the dense parts (fraction t/ρ, with t ∝ 1/view³), and where the points are sparser than the view needs
+// it draws them brighter. It also shows only a ball about the size of the view around the point you're looking at,
+// so the glow of the whole universe in front and behind doesn't drown the structure.
+const WEB_N0_R = 1.7e9;   // view radius at which the simulated ball is shown at full detail (t = 1)
+const WEB_RAMP = r => Math.min(1, Math.max(0, (r - 3e8) / 2.5e8));   // simulation takes over from 2MRS (as in tools/cosmic-web)
 const WEB_CL = [[.62, .72, 1], [.82, .87, 1], [1, .93, .82], [1, .82, .58]], WEB_AL = [.32, .5, .72, .95];
+const WEB_FADE = [4e6, 2.5e7, 1e12, 1e13], WEB_MATS = [];
+class WebBuf extends Buf { constructor(n) { super(n); this.rho = new Float32Array(n); this.rank = new Float32Array(n); }
+  put(x, y, z, c, ps, ws, al, rho) { const i = this.n; this.add(x, y, z, c, ps, ws, al); if (this.n > i) { this.rho[i] = rho; this.rank[i] = rnd(); } } }
+function addWebLayer(b, unit) {
+  const d = b.done(), p = makePoints(d), g = p.geometry, n = d.ps.length;
+  g.setAttribute('arho', new THREE.BufferAttribute(b.rho.subarray(0, n), 1)); g.setAttribute('arank', new THREE.BufferAttribute(b.rank.subarray(0, n), 1));
+  p.material.uniforms.uLod.value = 1; WEB_MATS.push(p.material);
+  return addLayer(p, [0, 0, 0], unit, WEB_FADE);
+}
 const SIM = await unpackWeb(WEB_SIM_B64, WEB_SIM_HALF);
-{ // real galaxies (2MRS). The survey is flux-limited: its galaxies thin out with distance (density ∝ sel(r)).
-  // Seen from afar, keep the glow per unit volume even, so the dense nearby sample doesn't burn
-  // out the middle of the map; zoomed in, brighten the layer so individual galaxies stand out.
-  const G = await unpackWeb(WEB_2MRS_B64, WEB_2MRS_HALF), b = new Buf(G.n);
-  const sel = r => Math.exp(-((r / 7.78e7) ** .709));   // measured fall-off of the survey's galaxy density
+let nSim = 0; for (let i = 0; i < SIM.n; i++) { const r = Math.hypot(SIM.pos[i * 3], SIM.pos[i * 3 + 1], SIM.pos[i * 3 + 2]); if (r > 7e8 && r < 1.15e9) nSim++; }
+nSim /= 4 / 3 * Math.PI * (1.15e9 ** 3 - 7e8 ** 3);                          // simulated points per ly³: the reference density
+{ // real galaxies (2MRS); the survey is flux-limited, so its density falls with distance as sel(r)
+  const G = await unpackWeb(WEB_2MRS_B64, WEB_2MRS_HALF), b = new WebBuf(G.n);
+  const sel = r => Math.exp(-((r / 7.78e7) ** .709)), n2 = 9.75e-22;           // fitted to the survey (tools/cosmic-web)
   const cEarly = [1, .8, .58], cLate = [.78, .86, 1];
   for (let i = 0; i < G.n; i++) {
     const x = G.pos[i * 3], y = G.pos[i * 3 + 1], z = G.pos[i * 3 + 2], r = Math.hypot(x, y, z), c = G.cls[i];
-    // light per unit volume matched to the simulated web beyond, so the real and simulated parts join evenly
-    const boost = Math.min(40, sel(3e7) / sel(r)), fill = c >= 2 ? .75 : 1;   // ZoA mirror copies a little fainter
-    const al = .016 * boost * fill * (1 - smooth01(r, 3.2e8, 5.6e8)) * (.8 + rnd() * .4);
-    b.add(x, y, z, (c & 1) ? cEarly : mixc(cLate, [1, 1, 1], rnd() * .4), 1.1 + .2 * Math.min(boost ** .6, 3), 2.5e5, al);
+    const share = 1 - WEB_RAMP(r); if (share <= 0) continue;
+    b.put(x, y, z, (c & 1) ? cEarly : mixc(cLate, [1, 1, 1], rnd() * .4), 1.1, 2.5e5, .6 * share * (c >= 2 ? .8 : 1) * (.8 + rnd() * .4), n2 * sel(r) / nSim);
   }
-  const L2 = addLayer(makePoints(b.done()), [0, 0, 0], 1, WEB_FADE_SIM);
-  L2.dim = [6e7, 1.5e9, 22]; L2.zoomOut = WEB_ZOOMOUT;
+  addWebLayer(b, 1);
 }
-{ // simulated web beyond the survey; brighter and warmer in the dense knots where galaxy clusters live
-  const b = new Buf(SIM.n);
+{ // simulated web; brighter and warmer in the dense knots where galaxy clusters live
+  const b = new WebBuf(SIM.n);
   for (let i = 0; i < SIM.n; i++) {
-    const x = SIM.pos[i * 3], y = SIM.pos[i * 3 + 1], z = SIM.pos[i * 3 + 2], c = SIM.cls[i];
-    // taper the outer edge into the thinner far web below
-    b.add(x, y, z, WEB_CL[c], 1.1 + c * .15, 3e5, WEB_AL[c] * (1 - .7 * smooth01(Math.hypot(x, y, z), .7 * WEB_SIM_HALF, WEB_SIM_HALF)) * (.8 + rnd() * .4));
+    const x = SIM.pos[i * 3], y = SIM.pos[i * 3 + 1], z = SIM.pos[i * 3 + 2], c = SIM.cls[i], ramp = WEB_RAMP(Math.hypot(x, y, z));
+    // in the hand-over shell the simulation was sampled ∝ ramp: its density is ramp, its share of the light is ramp
+    b.put(x, y, z, WEB_CL[c], 1.1 + c * .15, 3e5, WEB_AL[c] * ramp * (.8 + rnd() * .4), Math.max(ramp, .02));
   }
-  addLayer(makePoints(b.done()), [0, 0, 0], 1, WEB_FADE_SIM).zoomOut = WEB_ZOOMOUT;
+  addWebLayer(b, 1);
 }
-// --- the web beyond the simulated sphere, out to the particle horizon (46 Gly), stored in Mly ---
-// The universe is just as full out there, but drawing every galaxy would take millions of points. So, like a
-// real survey that only picks out the brightest galaxies far away, the points thin out with distance
-// (density ∝ r⁻⁴ beyond 1.2 Gly) while each one gets brighter, and the glow fades smoothly instead of
-// stopping at an edge. Out to 6 Gly the points come from turned copies of cubes cut from the simulation,
-// so the web keeps its texture; beyond that its filaments are finer than the spacing of the points, and
-// points are scattered evenly, reddening with distance (we see them as they were, younger and redshifted).
+// --- beyond the simulated ball, out to the particle horizon (46 Gly), stored in Mly ---
+// Out to 6 Gly the points come from turned copies of cubes cut from the simulation, so the web keeps its texture;
+// beyond that its filaments are finer than the spacing of the points, which are scattered evenly. Both redden
+// with distance: we see them as they were, younger and redshifted.
 const OBS_R = chiOfZ(1e6);
 {
-  const R0 = WEB_SIM_HALF, RC = 6e9, R = OBS_R * .985, S = .55e9, b = new Buf(480000);
-  let nIn = 0; for (let i = 0; i < SIM.n; i++) { const r = Math.hypot(SIM.pos[i * 3], SIM.pos[i * 3 + 1], SIM.pos[i * 3 + 2]); if (r > 7e8 && r < 1.15e9) nIn++; }
-  const nSim = nIn / (4 / 3 * Math.PI * (1.15e9 ** 3 - 7e8 ** 3));           // simulated points per ly³
-  const nFloor = 3e-28;                                                         // evenly spread far points per ly³
-  const dens = r => Math.max(.3 * nSim * Math.min(1, (R0 / r) ** 4), nFloor);
-  const gain = r => Math.min(3, r / R0);                                       // brighter as they thin out
+  const R0 = WEB_SIM_HALF, RC = 6e9, R = OBS_R * .985, S = .55e9, b = new WebBuf(400000);
+  const rho = r => .5 * (R0 / r) ** 3.5;                                          // far points per ly³, relative to nSim
   const red = r => Math.min(1, Math.max(0, (r - 2e9) / (R - 2e9)));
-  const add = (x, y, z, r, col, ps, al) => b.add(x / 1e6, y / 1e6, z / 1e6, mixc(col, [1, .62, .4], red(r)), ps, .3 + .7 * (1 - red(r)) , al);
+  const put = (x, y, z, r, col, ps, al) => b.put(x / 1e6, y / 1e6, z / 1e6, mixc(col, [1, .62, .4], red(r)), ps, .3, al, rho(r));
   // six source cubes (side S) lying wholly inside the simulated shell, one on each axis
   const src = [];
   for (let a = 0; a < 3; a++) for (const sg of [-1, 1]) {
@@ -4650,34 +4661,26 @@ const OBS_R = chiOfZ(1e6);
     for (let i = 0; i < SIM.n; i++) if (Math.abs(SIM.pos[i * 3] - c[0]) < S / 2 && Math.abs(SIM.pos[i * 3 + 1] - c[1]) < S / 2 && Math.abs(SIM.pos[i * 3 + 2] - c[2]) < S / 2) list.push(i);
     src.push({ c, list });
   }
-  const nt = Math.ceil(RC / S);
+  const PERMS = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [2, 1, 0], [1, 0, 2]], nt = Math.ceil(RC / S);
   for (let ix = -nt; ix <= nt; ix++) for (let iy = -nt; iy <= nt; iy++) for (let iz = -nt; iz <= nt; iz++) {
     const cx = ix * S, cy = iy * S, cz = iz * S, rc = Math.hypot(cx, cy, cz), rmin = Math.max(R0, rc - S * .87);
     if (rc + S * .87 < R0 || rmin > RC) continue;
-    const s = src[(rnd() * 6) | 0], perm = (rnd() * 6) | 0, P = [[0, 1, 2], [1, 2, 0], [2, 0, 1], [0, 2, 1], [2, 1, 0], [1, 0, 2]][perm];
-    const sg = [rnd() < .5 ? -1 : 1, rnd() < .5 ? -1 : 1, rnd() < .5 ? -1 : 1];
-    const pmax = Math.min(1, dens(rmin) / nSim);   // source cubes hold nSim points per ly³
-    let k = Math.min(s.list.length, Math.floor(s.list.length * pmax + rnd()));
+    const s = src[(rnd() * 6) | 0], P = PERMS[(rnd() * 6) | 0], sg = [rnd() < .5 ? -1 : 1, rnd() < .5 ? -1 : 1, rnd() < .5 ? -1 : 1];
+    let k = Math.floor(s.list.length * rho(rmin) + rnd());   // source cubes hold the full simulated density
     while (k-- > 0) {
       const j = s.list[(rnd() * s.list.length) | 0], q = [SIM.pos[j * 3] - s.c[0], SIM.pos[j * 3 + 1] - s.c[1], SIM.pos[j * 3 + 2] - s.c[2]];
       const x = cx + sg[0] * q[P[0]], y = cy + sg[1] * q[P[1]], z = cz + sg[2] * q[P[2]], r = Math.hypot(x, y, z);
-      if (r < R0 || r > RC || rnd() * dens(rmin) > dens(r)) continue;
-      const c = SIM.cls[j], g = gain(r);
-      add(x, y, z, r, WEB_CL[c], 1.1 + c * .15, WEB_AL[c] * g * (.8 + rnd() * .4));
+      if (r < R0 || r > RC || rnd() * rho(rmin) > rho(r)) continue;
+      const c = SIM.cls[j]; put(x, y, z, r, WEB_CL[c], 1.1 + c * .15, WEB_AL[c] * (.8 + rnd() * .4));
     }
   }
-  // beyond RC: even scatter following the same density profile (sampled by inverse CDF in radius)
-  const NR = 400, rs = [], cum = [0];
-  for (let i = 0; i <= NR; i++) rs.push(RC + (R - RC) * i / NR);
-  for (let i = 1; i <= NR; i++) { const r = (rs[i] + rs[i - 1]) / 2; cum.push(cum[i - 1] + dens(r) * 4 * Math.PI * r * r * (rs[i] - rs[i - 1])); }
-  const nOut = Math.round(cum[NR]);
+  // beyond RC: an even scatter with the same density profile (numbers per unit radius ∝ r^-1.5, sampled by inverse CDF)
+  const a0 = RC ** -.5, a1 = R ** -.5, nOut = Math.round(.5 * R0 ** 3.5 * nSim * 4 * Math.PI * 2 * (a0 - a1));
   for (let n = 0; n < nOut; n++) {
-    const u = rnd() * cum[NR]; let lo = 0, hi = NR; while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] < u) lo = m; else hi = m; }
-    const r = rs[lo] + (rs[hi] - rs[lo]) * (u - cum[lo]) / (cum[hi] - cum[lo]);
-    const v = [gauss(), gauss(), gauss()], l = Math.hypot(...v);
-    add(v[0] / l * r, v[1] / l * r, v[2] / l * r, r, [.8, .85, 1], 1.1, (.45 + rnd() * .4) * gain(r) * .5);
+    const r = (a0 - rnd() * (a0 - a1)) ** -2, v = [gauss(), gauss(), gauss()], l = Math.hypot(...v);
+    put(v[0] / l * r, v[1] / l * r, v[2] / l * r, r, [.8, .85, 1], 1.1, .45 + rnd() * .4);
   }
-  addLayer(makePoints(b.done()), [0, 0, 0], 1e6, [4e6, 2.5e7, 1e12, 1e13]).zoomOut = [4e9, .3];   // sparse, so it can stay brighter
+  addWebLayer(b, 1e6);
 }
 // --- CMB shell ---
 {
@@ -4917,7 +4920,6 @@ function frame(now) {
 
   for (const L of layers) {
     let op = fade4(Rv, L.fade);
-    if (L.zoomOut) op *= Math.min(1, (L.zoomOut[0] / Rv) ** L.zoomOut[1]);
     if (L.dim) { const [r0, r1, g] = L.dim, k = Math.min(1, Math.max(0, Math.log(Rv / r0) / Math.log(r1 / r0))); op *= g + (1 - g) * k; }
     L.obj.visible = op > .004;
     if (!L.obj.visible) continue;
@@ -4925,6 +4927,9 @@ function frame(now) {
     const sc = L.unit / Rv; L.obj.scale.setScalar(sc);
     L.obj.material.uniforms.uScale.value = sc; L.obj.material.uniforms.uOpacity.value = op;
   }
+  { // zoomed in, there's little in front of or behind the view to drown it, so look further around the focus
+    const w = 1 + 2 * Math.min(1, Math.max(0, Math.log10(WEB_N0_R / Rv) / 1.5));
+    for (const m of WEB_MATS) { m.uniforms.uT.value = (WEB_N0_R / Rv) ** 3; m.uniforms.uWin0.value = .9 * w; m.uniforms.uWin1.value = 1.6 * w; m.uniforms.uBoostMax.value = 6 * w; } }
   // catalogue
   screen.clear();
   const cands = [];
