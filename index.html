@@ -4612,7 +4612,8 @@ const smooth01 = (x, a, b) => { const t = Math.min(1, Math.max(0, (x - a) / (b -
 const WEB_N0_R = 1.7e9;   // view radius at which the simulated ball is shown at full detail (t = 1)
 const WEB_RAMP = r => Math.min(1, Math.max(0, (r - 3e8) / 2.5e8));   // simulation takes over from 2MRS (as in tools/cosmic-web)
 const WEB_CL = [[.62, .72, 1], [.82, .87, 1], [1, .93, .82], [1, .82, .58]], WEB_AL = [.32, .5, .72, .95];
-const WEB_FADE = [4e6, 2.5e7, 1e12, 1e13], WEB_MATS = [];
+// fades in from the Local Group scale (faintly at first) so there's a background of galaxies beyond it
+const WEB_FADE = [2e5, 2.5e7, 1e12, 1e13], WEB_MATS = [];
 class WebBuf extends Buf { constructor(n) { super(n); this.rho = new Float32Array(n); this.rank = new Float32Array(n); }
   put(x, y, z, c, ps, ws, al, rho) { const i = this.n; this.add(x, y, z, c, ps, ws, al); if (this.n > i) { this.rho[i] = rho; this.rank[i] = rnd(); } } }
 function addWebLayer(b, unit) {
@@ -4928,8 +4929,10 @@ function frame(now) {
     L.obj.material.uniforms.uScale.value = sc; L.obj.material.uniforms.uOpacity.value = op;
   }
   { // zoomed in, there's little in front of or behind the view to drown it, so look further around the focus
-    const w = 1 + 2 * Math.min(1, Math.max(0, Math.log10(WEB_N0_R / Rv) / 1.5));
-    for (const m of WEB_MATS) { m.uniforms.uT.value = (WEB_N0_R / Rv) ** 3; m.uniforms.uWin0.value = .9 * w; m.uniforms.uWin1.value = 1.6 * w; m.uniforms.uBoostMax.value = 6 * w; } }
+    // Below the Virgo scale, reach out ~1 billion ly so nearby groups are seen against a backdrop of galaxies
+    // (a view only covers a small patch of sky, so it takes a deep backdrop to show more than a scattering).
+    const w0 = 1 + 2 * Math.min(1, Math.max(0, Math.log10(WEB_N0_R / Rv) / 1.5)), win = Math.max(.9 * w0, Math.min(1e9, 1.5e8 * (6e7 / Rv) ** .5) / Rv);
+    for (const m of WEB_MATS) { m.uniforms.uT.value = (WEB_N0_R / Rv) ** 3; m.uniforms.uWin0.value = win; m.uniforms.uWin1.value = win * 1.8; m.uniforms.uBoostMax.value = 6 * w0; } }
   // catalogue
   screen.clear();
   const cands = [];
